@@ -6,6 +6,8 @@ A simple Python CLI chatbot that loads a local **GGUF** model via
 ## Features
 
 - Loads any local `.gguf` model.
+- Supports **SenseNova-Loop** (`sensenova_loop` architecture) GGUF text models
+  when built with the included installer script.
 - **Replies stream to the terminal** as they are generated, token by token.
 - **Reasoning is never printed** — when the model thinks, the reasoning block is
   filtered out of the stream and only the final answer is shown.
@@ -25,6 +27,33 @@ A simple Python CLI chatbot that loads a local **GGUF** model via
 ```bash
 pip install -r requirements.txt
 ```
+
+### SenseNova-Loop support
+
+The upstream `llama-cpp-python` wheel does not yet include the `sensenova_loop`
+architecture. To run SenseNova-Loop GGUFs (such as `SenseNova-Loop-9B`), build
+`llama-cpp-python` from source against the validated llama.cpp revision with:
+
+```bash
+./scripts/install_llama_cpp_sensenova.sh
+```
+
+The script builds `llama-cpp-python` v0.3.38 with the `sensenova_loop`
+implementation from llama.cpp PR #32588 (commit `2683845da`). It installs into
+the active Python environment, so run it with the project virtualenv activated.
+The script uses CMake/Ninja (installed into the environment automatically) and
+produces a CPU build by default; pass `CMAKE_ARGS` to customize the build.
+
+Then run a SenseNova-Loop model like any other GGUF:
+
+```bash
+python chatbot.py -m models/SenseNova-Loop-9B-Q4_K_M.gguf --ctx 4096 --temp 0.7
+```
+
+`--think true|false` / `/think` control SenseNova-Loop's reasoning mode via the
+chat template's `enable_thinking` setting, and reasoning is still stripped from
+the visible stream. This CLI handles text prompts; image input via an `mmproj`
+projector is not implemented here.
 
 ## Run
 

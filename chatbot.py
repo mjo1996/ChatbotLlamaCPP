@@ -36,6 +36,13 @@ except ImportError:
 HISTORY_DIR = Path.home() / ".chatbot_llamacpp" / "chats"
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 
+# Architectures this chatbot has explicit support/handling for. SenseNova-Loop
+# uses the chat template's enable_thinking switch and think tags, which the
+# existing reasoning handling below already supports.
+ARCHITECTURE_LABELS = {
+    "sensenova_loop": "SenseNova-Loop",
+}
+
 
 def ensure_history_dir() -> None:
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
@@ -497,7 +504,24 @@ def main() -> int:
     if args.threads is not None:
         llm_kwargs["n_threads"] = args.threads
 
-    llm = Llama(**llm_kwargs)
+    try:
+        llm = Llama(**llm_kwargs)
+    except Exception as exc:
+        message = str(exc)
+        if "sensenova_loop" in message or "unknown model architecture" in message.lower():
+            sys.stderr.write(
+                f"Error loading model: {message}\n"
+                "This model's architecture is not supported by the installed "
+                "llama-cpp-python build.\n"
+                "For SenseNova-Loop support, rebuild it with:\n"
+                "  ./scripts/install_llama_cpp_sensenova.sh\n"
+            )
+            return 1
+        raise
+
+    architecture = llm.metadata.get("general.architecture", "unknown")
+    architecture_label = ARCHITECTURE_LABELS.get(architecture, architecture)
+    print(f"  architecture={architecture_label}")
 
     thinking = install_thinking_control(llm)
     thinking["enabled"] = args.think

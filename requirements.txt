@@ -1,1 +1,4 @@
+# For SenseNova-Loop (sensenova_loop) support, build llama-cpp-python from
+# source with ./scripts/install_llama_cpp_sensenova.sh instead of using the
+# upstream wheel.
 llama-cpp-python>=0.2.70
