@@ -6,6 +6,7 @@ Features:
 - User-configurable context length and temperature.
 - Replies are streamed to the terminal token by token as they are generated.
 - Reasoning ("thinking") is stripped from the stream, so only the answer shows.
+- Supports SenseNova-Loop and K2-Horizon reasoning models/templates.
 - Conversation history is fed back to the model for context.
 - Chats are persisted to disk as JSON files (can be disabled with /nohistory).
 - A new chat is opened by default; user can start a new chat at any time.
@@ -36,11 +37,14 @@ except ImportError:
 HISTORY_DIR = Path.home() / ".chatbot_llamacpp" / "chats"
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 
-# Architectures this chatbot has explicit support/handling for. SenseNova-Loop
-# uses the chat template's enable_thinking switch and think tags, which the
-# existing reasoning handling below already supports.
+# Architectures this chatbot has explicit support/handling for.
+# SenseNova-Loop uses the chat template's enable_thinking switch and think tags.
+# K2-Horizon always thinks (with a reasoning_effort selector) and wraps reasoning
+# in <ifm|think*> tags, handled by the per-architecture reasoning settings below.
+K2_HORIZON_ARCHITECTURE = "k2-horizon"
 ARCHITECTURE_LABELS = {
     "sensenova_loop": "SenseNova-Loop",
+    K2_HORIZON_ARCHITECTURE: "K2-Horizon",
 }
 
 
@@ -112,35 +116,84 @@ def build_prompt(messages: list[dict]) -> str:
 # that treat angle-bracket text as markup cannot mangle them in this file.
 THINK_OPEN_TAG = "<" + "think" + ">"
 THINK_CLOSE_TAG = "</" + "think" + ">"
+
+# K2-Horizon's reasoning tags depend on the reasoning effort. Its 3.7B checkpoint
+# at medium effort is known to open with <ifm|think_fast> but close with the
+# generic </ifm|think>, so accept any K2 closing tag.
+_K2_THINK_NAMES = ("ifm|think", "ifm|think_fast", "ifm|think_faster")
+K2_THINK_OPEN_TAGS = tuple("<" + name + ">" for name in _K2_THINK_NAMES)
+K2_THINK_CLOSE_TAGS = tuple("</" + name + ">" for name in _K2_THINK_NAMES)
+# Message fields K2-Horizon's chat template accepts for an assistant's reasoning.
+# It raises if a prior assistant message has none of them, so history rendered
+# for K2 gets an empty reasoning_content field added where needed.
+K2_THINKING_FIELDS = (
+    "think",
+    "think_fast",
+    "think_faster",
+    "reasoning_content",
+    "reasoning",
+)
+
 # Only announce thinking once a reasonable amount of it has been hidden, so an
 # empty thinking block (the shape Qwen3 emits when thinking is off) never
 # flickers a status message on screen.
 THINK_NOTICE_CHARS = 40
 
 
+def think_tags_for(
+    architecture: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the reasoning (open, close) tags used by an architecture."""
+    if architecture == K2_HORIZON_ARCHITECTURE:
+        return K2_THINK_OPEN_TAGS, K2_THINK_CLOSE_TAGS
+    return (THINK_OPEN_TAG,), (THINK_CLOSE_TAG,)
+
+
+def prepare_messages_for_template(
+    messages: list[dict], architecture: str | None
+) -> list[dict]:
+    """Adapt stored messages to what the model's chat template requires.
+
+    K2-Horizon's template rejects any assistant history message that lacks a
+    thinking field. The chatbot deliberately keeps only final answers in chat
+    history, so supply an empty ``reasoning_content`` when rendering history;
+    otherwise the template raises on the second user turn.
+    """
+    if architecture != K2_HORIZON_ARCHITECTURE:
+        return messages
+    prepared = []
+    for message in messages:
+        if message.get("role") == "assistant" and not any(
+            field in message for field in K2_THINKING_FIELDS
+        ):
+            message = {**message, "reasoning_content": ""}
+        prepared.append(message)
+    return prepared
+
+
 class ThinkingStripper:
     """Strip a leading reasoning block from a token stream.
 
-    Reasoning models wrap their reasoning in ``think`` tags that the chat
-    template opens *before* the answer, so the reasoning arrives interleaved in
-    the same text stream as the visible reply. This filter drops everything
-    between the tags and passes the rest through as soon as it is unambiguous,
-    which keeps streaming live instead of buffering the whole reply.
+    Reasoning models wrap their reasoning in tags that the chat template opens
+    *before* the answer, so the reasoning arrives interleaved in the same text
+    stream as the visible reply. This filter drops everything between the tags
+    and passes the rest through as soon as it is unambiguous, which keeps
+    streaming live instead of buffering the whole reply.
 
     ``starts_inside`` covers the other half of the story: some templates (Qwen3
-    among them) open the reasoning block in the *prompt*, so the stream begins
-    mid-reasoning with no opening tag to spot and only the closing tag to end
-    it. See :func:`prompt_opens_thinking`.
+    and K2-Horizon among them) open the reasoning block in the *prompt*, so the
+    stream begins mid-reasoning with no opening tag to spot and only the closing
+    tag to end it. See :func:`prompt_opens_thinking`.
     """
 
     def __init__(
         self,
-        open_tag: str = THINK_OPEN_TAG,
-        close_tag: str = THINK_CLOSE_TAG,
+        open_tags: tuple[str, ...] = (THINK_OPEN_TAG,),
+        close_tags: tuple[str, ...] = (THINK_CLOSE_TAG,),
         starts_inside: bool = False,
     ) -> None:
-        self._open = open_tag
-        self._close = close_tag
+        self._open = open_tags
+        self._close = close_tags
         self._buffer = ""
         self._decided = starts_inside
         self.in_thinking = starts_inside
@@ -148,6 +201,21 @@ class ThinkingStripper:
         # answer, even when a chunk boundary lands right after the closing tag.
         self._skip_space = starts_inside
         self.hidden_chars = 0
+
+    def _find_close_tag(self) -> tuple[int, str] | None:
+        """Find the earliest closing tag in the buffer (longest on a tie)."""
+        best: tuple[int, str] | None = None
+        for tag in self._close:
+            index = self._buffer.find(tag)
+            if index == -1:
+                continue
+            if (
+                best is None
+                or index < best[0]
+                or (index == best[0] and len(tag) > len(best[1]))
+            ):
+                best = (index, tag)
+        return best
 
     def feed(self, text: str) -> str:
         """Consume newly streamed ``text`` and return the visible part of it."""
@@ -157,30 +225,38 @@ class ThinkingStripper:
         visible: list[str] = []
         while self._buffer:
             if self.in_thinking:
-                end = self._buffer.find(self._close)
-                if end == -1:
+                match = self._find_close_tag()
+                if match is None:
                     # Keep a tail: the closing tag may straddle two chunks.
-                    keep = len(self._close) - 1
+                    keep = max(len(tag) for tag in self._close) - 1
                     self.hidden_chars += max(0, len(self._buffer) - keep)
                     self._buffer = self._buffer[-keep:] if keep else ""
                     break
-                self.hidden_chars += end + len(self._close)
-                self._buffer = self._buffer[end + len(self._close):].lstrip("\n")
+                end, tag = match
+                self.hidden_chars += end + len(tag)
+                self._buffer = self._buffer[end + len(tag):].lstrip("\n")
                 self.in_thinking = False
+                self._decided = True
                 self._skip_space = True
                 continue
             if not self._decided:
                 stripped = self._buffer.lstrip()
-                if stripped.startswith(self._open):
-                    self._buffer = stripped[len(self._open):]
+                matched_open = next(
+                    (tag for tag in self._open if stripped.startswith(tag)), None
+                )
+                if matched_open is not None:
+                    self._buffer = stripped[len(matched_open):]
                     self.in_thinking = True
+                    self._decided = True
+                    self._skip_space = True
                     continue
-                if self._open.startswith(stripped):
+                if any(tag.startswith(stripped) for tag in self._open):
                     # Might still become the opening tag; wait for more tokens.
                     break
                 self._decided = True
+                self._skip_space = True
                 self._buffer = stripped
-            elif self._skip_space:
+            if self._skip_space:
                 stripped = self._buffer.lstrip()
                 if not stripped:
                     # Whitespace only so far: hold it back and wait.
@@ -202,8 +278,19 @@ class ThinkingStripper:
         return tail
 
 
+def thinking_template_kwargs(thinking: dict | None) -> dict:
+    """Template variables to pass for the current reasoning controls."""
+    if not thinking:
+        return {}
+    if thinking.get("architecture") == K2_HORIZON_ARCHITECTURE:
+        effort = thinking.get("reasoning_effort")
+        return {} if effort is None else {"reasoning_effort": effort}
+    enabled = thinking.get("enabled")
+    return {} if enabled is None else {"enable_thinking": enabled}
+
+
 def prompt_opens_thinking(
-    llm: Llama, enabled: bool | None, messages: list[dict] | None = None
+    llm: Llama, thinking: dict | None, messages: list[dict] | None = None
 ) -> bool:
     """Report whether the chat template leaves the prompt inside a think block.
 
@@ -215,6 +302,8 @@ def prompt_opens_thinking(
     template = llm.metadata.get("tokenizer.chat_template")
     if not template:
         return False
+    architecture = thinking.get("architecture") if thinking else None
+    open_tags, _ = think_tags_for(architecture)
     try:
         formatter = llama_chat_format.Jinja2ChatFormatter(
             template=template,
@@ -222,12 +311,13 @@ def prompt_opens_thinking(
             bos_token="",
             stop_token_ids=[],
         )
-        extra = {} if enabled is None else {"enable_thinking": enabled}
+        extra = thinking_template_kwargs(thinking)
         probe = messages or [{"role": "user", "content": "hi"}]
+        probe = prepare_messages_for_template(probe, architecture)
         rendered = formatter(messages=probe, **extra).prompt
     except Exception:
         return False
-    return rendered.rstrip().endswith(THINK_OPEN_TAG)
+    return any(rendered.rstrip().endswith(tag) for tag in open_tags)
 
 
 ASSISTANT_PROMPT = "Assistant: "
@@ -303,12 +393,18 @@ def generate_reply(
         )
         chat_completion = False
 
+    architecture = thinking.get("architecture") if thinking else None
+    open_tags, close_tags = think_tags_for(architecture)
     if chat_completion and thinking is not None:
         # The template may have opened the reasoning block in the prompt itself,
         # in which case the whole run up to the closing tag is reasoning.
-        starts_inside = prompt_opens_thinking(llm, thinking["enabled"], messages)
+        starts_inside = prompt_opens_thinking(llm, thinking, messages)
 
-    stripper = ThinkingStripper(starts_inside=starts_inside)
+    stripper = ThinkingStripper(
+        open_tags=open_tags,
+        close_tags=close_tags,
+        starts_inside=starts_inside,
+    )
     announced = False
     for piece in _iter_stream_text(stream, chat_completion):
         visible = stripper.feed(piece)
@@ -350,27 +446,41 @@ def argparse_bool(value: str) -> bool:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def install_thinking_control(llm: Llama) -> dict:
-    """Let the chat template's ``enable_thinking`` variable be toggled at runtime.
+def install_thinking_control(llm: Llama, architecture: str | None = None) -> dict:
+    """Make the model's reasoning controls available at runtime.
 
-    ``enable_thinking`` is the llama.cpp-compatible reasoning switch: chat
-    templates that support it (e.g. Qwen3) emit an empty reasoning block when it
-    is ``False`` and think normally when it is ``True`` or absent. Templates that
-    do not reference the variable simply ignore the extra argument.
+    For most models this toggles the chat template's ``enable_thinking``
+    variable: templates that support it (e.g. Qwen3) emit an empty reasoning
+    block when it is ``False`` and think normally when it is ``True`` or absent.
+    Templates that do not reference the variable simply ignore the extra
+    argument.
+
+    K2-Horizon always thinks, so instead its ``reasoning_effort`` template
+    variable selects the depth (``high``/``medium``/``low``), and assistant
+    history messages are given an empty ``reasoning_content`` when the template
+    requires a thinking field.
 
     Returns a state dict whose ``"enabled"`` key holds ``True`` (think), ``False``
-    (do not think) or ``None`` (leave the model's own default untouched).
+    (do not think) or ``None`` (model default), and whose ``"reasoning_effort"``
+    key holds the K2-Horizon effort or ``None`` (model default).
     """
     base_handler = (
         llm.chat_handler
         or llm._chat_handlers.get(llm.chat_format)
         or llama_chat_format.get_chat_completion_handler(llm.chat_format)
     )
-    state: dict = {"enabled": None}
+    state: dict = {
+        "enabled": None,
+        "reasoning_effort": None,
+        "architecture": architecture,
+    }
 
     def handler_with_thinking(*args, **kwargs):
-        if state["enabled"] is not None:
-            kwargs["enable_thinking"] = state["enabled"]
+        if architecture == K2_HORIZON_ARCHITECTURE and "messages" in kwargs:
+            kwargs["messages"] = prepare_messages_for_template(
+                kwargs["messages"], architecture
+            )
+        kwargs.update(thinking_template_kwargs(state))
         return base_handler(*args, **kwargs)
 
     llm.chat_handler = handler_with_thinking
@@ -388,6 +498,7 @@ def print_help() -> None:
         "  /nohistory      Toggle saving chats to disk (on/off)\n"
         "  /temp <value>   Change temperature for subsequent replies\n"
         "  /think <value>  Enable/disable thinking (true/false), or show current state\n"
+        "  /effort <level> Set K2-Horizon reasoning effort (high/medium/low), or show it\n"
         "  /help           Show this help\n"
         "  /exit, /quit    Exit the program\n"
     )
@@ -419,7 +530,19 @@ def parse_args() -> argparse.Namespace:
             "Enable or disable 'thinking' (reasoning) for models that offer both "
             "modes, e.g. --think=false. Sets the chat template's enable_thinking "
             "variable (llama.cpp-compatible); models whose template does not "
-            "define it are unaffected. Default: keep the model's own default."
+            "define it are unaffected. Default: keep the model's own default. "
+            "K2-Horizon always thinks; use --effort there instead."
+        ),
+    )
+    p.add_argument(
+        "--effort",
+        "--reasoning-effort",
+        dest="effort",
+        choices=("high", "medium", "low"),
+        default=None,
+        help=(
+            "Reasoning effort for K2-Horizon models (sets the chat template's "
+            "reasoning_effort variable). Default: model default (high)."
         ),
     )
     p.add_argument(
@@ -487,13 +610,6 @@ def main() -> int:
     )
 
     print(f"\nLoading model: {model_path}")
-    think_label = (
-        "model default" if args.think is None else ("on" if args.think else "off")
-    )
-    print(
-        f"  n_ctx={n_ctx}  temperature={temperature}  "
-        f"gpu_layers={args.gpu_layers}  thinking={think_label}"
-    )
 
     llm_kwargs = {
         "model_path": model_path,
@@ -508,12 +624,16 @@ def main() -> int:
         llm = Llama(**llm_kwargs)
     except Exception as exc:
         message = str(exc)
-        if "sensenova_loop" in message or "unknown model architecture" in message.lower():
+        if (
+            "sensenova_loop" in message
+            or "k2-horizon" in message.lower()
+            or "unknown model architecture" in message.lower()
+        ):
             sys.stderr.write(
                 f"Error loading model: {message}\n"
                 "This model's architecture is not supported by the installed "
                 "llama-cpp-python build.\n"
-                "For SenseNova-Loop support, rebuild it with:\n"
+                "For SenseNova-Loop or K2-Horizon support, rebuild it with:\n"
                 "  ./scripts/install_llama_cpp_sensenova.sh\n"
             )
             return 1
@@ -521,10 +641,30 @@ def main() -> int:
 
     architecture = llm.metadata.get("general.architecture", "unknown")
     architecture_label = ARCHITECTURE_LABELS.get(architecture, architecture)
-    print(f"  architecture={architecture_label}")
+    is_k2 = architecture == K2_HORIZON_ARCHITECTURE
 
-    thinking = install_thinking_control(llm)
-    thinking["enabled"] = args.think
+    if is_k2:
+        effort_label = args.effort or "high (default)"
+        think_label = f"always on, effort={effort_label}"
+    else:
+        think_label = (
+            "model default" if args.think is None else ("on" if args.think else "off")
+        )
+    print(
+        f"  n_ctx={n_ctx}  temperature={temperature}  "
+        f"gpu_layers={args.gpu_layers}  thinking={think_label}"
+    )
+    print(f"  architecture={architecture_label}")
+    if is_k2 and args.think is not None:
+        print("  note: K2-Horizon always thinks; --think is ignored (use --effort).")
+    elif not is_k2 and args.effort is not None:
+        print("  note: --effort only applies to K2-Horizon; ignored for this model.")
+
+    thinking = install_thinking_control(llm, architecture)
+    if is_k2:
+        thinking["reasoning_effort"] = args.effort
+    else:
+        thinking["enabled"] = args.think
 
     save_enabled = not args.no_history
     chat = new_chat(args.system)
@@ -620,6 +760,13 @@ def main() -> int:
                 except ValueError:
                     print("Invalid temperature value.\n")
             elif cmd == "/think":
+                if is_k2:
+                    current = thinking["reasoning_effort"] or "high (default)"
+                    print(
+                        f"K2-Horizon always thinks (effort: {current}). "
+                        "Use /effort high|medium|low.\n"
+                    )
+                    continue
                 if not arg:
                     current = thinking["enabled"]
                     shown = (
@@ -636,6 +783,20 @@ def main() -> int:
                     )
                 except ValueError as exc:
                     print(f"{exc}\n")
+            elif cmd == "/effort":
+                if not is_k2:
+                    print("Reasoning effort is only configurable for K2-Horizon.\n")
+                    continue
+                if not arg:
+                    current = thinking["reasoning_effort"] or "high (default)"
+                    print(f"Current reasoning effort: {current}\n")
+                    continue
+                level = arg.strip().lower()
+                if level not in ("high", "medium", "low"):
+                    print("Invalid reasoning effort; use high, medium, or low.\n")
+                    continue
+                thinking["reasoning_effort"] = level
+                print(f"Reasoning effort set to {level}\n")
             else:
                 print(f"Unknown command: {cmd}. Type /help for help.\n")
             continue

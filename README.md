@@ -6,8 +6,9 @@ A simple Python CLI chatbot that loads a local **GGUF** model via
 ## Features
 
 - Loads any local `.gguf` model.
-- Supports **SenseNova-Loop** (`sensenova_loop` architecture) GGUF text models
-  when built with the included installer script.
+- Supports **SenseNova-Loop** (`sensenova_loop` architecture) and
+  **K2-Horizon** (`k2-horizon` architecture) GGUF text models when built with
+  the included installer script.
 - **Replies stream to the terminal** as they are generated, token by token.
 - **Reasoning is never printed** — when the model thinks, the reasoning block is
   filtered out of the stream and only the final answer is shown.
@@ -54,6 +55,31 @@ python chatbot.py -m models/SenseNova-Loop-9B-Q4_K_M.gguf --ctx 4096 --temp 0.7
 chat template's `enable_thinking` setting, and reasoning is still stripped from
 the visible stream. This CLI handles text prompts; image input via an `mmproj`
 projector is not implemented here.
+
+### K2-Horizon support
+
+The same installer script builds `llama-cpp-python` against a llama.cpp revision
+that includes K2-Horizon (`k2-horizon`) architecture support (mainline llama.cpp
+support merged in release `b11454`; the validated fork revision includes it).
+
+K2-Horizon always thinks, so it uses a reasoning-effort setting instead of the
+on/off `enable_thinking` switch:
+
+```bash
+python chatbot.py -m models/K2-Horizon-4B-Q4_K_M.gguf --ctx 32768 --temp 1.0 --effort high
+```
+
+- `--effort high|medium|low` (alias `--reasoning-effort`) sets K2-Horizon's
+  `reasoning_effort` chat-template variable; `high` is the model default. Change
+  it during a session with `/effort`. `--think` / `/think` do not disable
+  K2-Horizon's reasoning and are ignored (with a note) for this architecture.
+- Recommended sampling: `temperature=1.0` and `top_p=0.95` for 3.7B and larger;
+  `temperature=0.6` for 0.9B. Give at least `32768` tokens of context/output
+  budget so reasoning can finish before the answer starts.
+- K2-Horizon wraps its reasoning in `<ifm|think>` / `<ifm|think_fast>` /
+  `<ifm|think_faster>` tags. These are stripped from the visible stream, and only
+  final answers are saved in chat history; the template's required assistant
+  thinking field is supplied as empty when rendering history.
 
 ## Run
 
@@ -111,6 +137,7 @@ with no reasoning and no tag markers — is stored in the chat history.
 /nohistory      Toggle saving chats to disk (on/off)
 /temp <value>   Change temperature for subsequent replies
 /think <value>  Enable/disable thinking (true/false), or show current state
+/effort <level> Set K2-Horizon reasoning effort (high/medium/low), or show it
 /help           Show help
 /exit, /quit    Exit
 ```

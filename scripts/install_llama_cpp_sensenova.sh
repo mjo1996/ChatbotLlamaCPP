@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build and install llama-cpp-python with SenseNova-Loop (`sensenova_loop`)
-# architecture support.
+# and K2-Horizon (`k2-horizon`) architecture support.
 #
-# Prebuilt llama-cpp-python wheels bundle a llama.cpp revision that does not
-# include the `sensenova_loop` architecture yet. This script builds
-# llama-cpp-python from source against the validated llama.cpp fork revision
-# from ggml-org/llama.cpp PR #32588 (see the SenseNova-Loop-9B-GGUF model card).
+# Prebuilt llama-cpp-python wheels bundle a llama.cpp revision that may not
+# include these architectures. This script builds llama-cpp-python from source
+# against the validated llama.cpp fork revision from ggml-org/llama.cpp PR #32588
+# (see the SenseNova-Loop-9B-GGUF model card); that revision also contains
+# K2-Horizon support (mainline llama.cpp release b11454).
 #
 # Usage (inside the project virtualenv):
 #   ./scripts/install_llama_cpp_sensenova.sh
@@ -59,6 +60,10 @@ if ! grep -q "sensenova_loop" "${WORK_DIR}/llama.cpp/src/llama-arch.cpp"; then
     echo "Error: ${LLAMA_CPP_REPO}@${LLAMA_CPP_REV} does not include sensenova_loop support." >&2
     exit 1
 fi
+if ! grep -q "k2-horizon" "${WORK_DIR}/llama.cpp/src/llama-arch.cpp"; then
+    echo "Error: ${LLAMA_CPP_REPO}@${LLAMA_CPP_REV} does not include K2-Horizon support." >&2
+    exit 1
+fi
 
 rm -rf "${WORK_DIR}/llama-cpp-python/vendor/llama.cpp"
 mv "${WORK_DIR}/llama.cpp" "${WORK_DIR}/llama-cpp-python/vendor/llama.cpp"
@@ -71,6 +76,6 @@ CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL}" \
     "${WORK_DIR}/llama-cpp-python"
 
 echo
-echo "Installed llama-cpp-python with sensenova_loop support."
+echo "Installed llama-cpp-python with sensenova_loop and k2-horizon support."
 echo "Verify with:"
 echo "  ${PYTHON} -c \"from llama_cpp import Llama; print('ok')\""
