@@ -2,3 +2,4 @@ venv
 models/
 personalized_startup.md
 __pycache__/
+.env
